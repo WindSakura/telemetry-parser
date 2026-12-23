@@ -58,6 +58,14 @@ impl Sony {
                 frame_readout_time: None
             });
         }
+        if memmem::find(buffer, b"<NonRealTimeMeta").is_some()
+          && memmem::find(buffer, b"rtmd").is_some() {
+            return Some(Self {
+                model: None,
+                lens: util::find_between(buffer, b"Lens modelName=\"", b'"'),
+                frame_readout_time: None
+            });
+        }
         if buffer.len() > 4
           && buffer[..4] == [0x06, 0x0E, 0x2B, 0x34] // MXF header
           && memmem::find(buffer, &hex_literal::hex!("060e2b34 01020101 0d010301 17010201")).is_some() // Ancillary, SMPTE ST 436
@@ -113,6 +121,12 @@ impl Sony {
         let mut cooke_error_logged = false;
         for sample in samples.iter_mut() {
             if let Some(ref mut map) = sample.tag_map {
+                if self.model.is_none() {
+                    if let Some(v) = map.get(&GroupId::Default).and_then(|x| x.get_t(TagId::CameraAttributes) as Option<&String>) {
+                        self.model = v.split(|c: char| c.is_whitespace() || c == '\0').find(|x| !x.is_empty()).map(str::to_owned);
+                    }
+                }
+
                 if map.contains_key(&GroupId::Accelerometer) {
                     util::insert_tag(map, tag!(parsed GroupId::Accelerometer, TagId::Unit, "Accelerometer unit", String, |v| v.to_string(), "g".into(), Vec::new()), options);
                 }
@@ -250,5 +264,36 @@ impl Sony {
             util::insert_tag(map, tag_info, options);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_non_real_time_meta_without_device() {
+        let buffer = br#"<NonRealTimeMeta xmlns="urn:schemas-professionalDisc:nonRealTimeMeta:ver.2.20"><Lens modelName="E 28-75mm F2.8-2.8"/></NonRealTimeMeta>rtmd"#;
+        let sony = Sony::detect(buffer, "C1880.MP4", &InputOptions::default()).unwrap();
+        assert_eq!(sony.model, None);
+        assert_eq!(sony.lens.as_deref(), Some("E 28-75mm F2.8-2.8"));
+        assert!(Sony::detect(b"<NonRealTimeMeta/>", "no-rtmd.MP4", &InputOptions::default()).is_none());
+    }
+
+    #[test]
+    fn camera_model_from_rtmd_attributes() {
+        let attributes = b"ILCE-7CM2 7513682\0\0";
+        let mut data = hex_literal::hex!("060e2b34 02530101 0c020101 02010000").to_vec();
+        data.extend_from_slice(&[0x81, 0x14]);
+        data.extend_from_slice(&(attributes.len() as u16).to_be_bytes());
+        data.extend_from_slice(attributes);
+
+        let mut map = GroupedTagMap::new();
+        let options = InputOptions::default();
+        Sony::parse_metadata(&data, &options, &mut map).unwrap();
+        let mut samples = vec![SampleInfo { tag_map: Some(map), ..Default::default() }];
+        let mut sony = Sony::default();
+        sony.process_map(&mut samples, &options);
+        assert_eq!(sony.model.as_deref(), Some("ILCE-7CM2"));
     }
 }
